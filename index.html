@@ -176,6 +176,9 @@ ol.steps li b{color:var(--navy)}
 .ptable{width:100%;font-size:12.5px;border-collapse:collapse}
 .ptable td{padding:6px 4px;border-bottom:1px solid #edf1f5}
 .ptable td:last-child{text-align:right;font-weight:700}
+.ptable.acc td{vertical-align:top;padding:8px 4px;line-height:1.4}
+.ptable.acc td:last-child{white-space:nowrap;color:var(--navy);font-size:12px}
+.ptable .d{color:var(--muted);font-size:11.8px}
 footer{padding:4px 18px 14px;font-size:11.5px;color:var(--muted);text-align:center}
 .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%) translateY(20px);background:var(--navy);color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;font-weight:600;opacity:0;transition:all .25s;z-index:50;pointer-events:none}
 .toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -221,6 +224,7 @@ footer{padding:4px 18px 14px;font-size:11.5px;color:var(--muted);text-align:cent
           <label><input type="checkbox" data-v="tapadera" checked>Tapadera</label>
           <label><input type="checkbox" data-v="modulos">Ver módulos</label>
           <label><input type="checkbox" data-v="corte">Corte</label>
+          <label><input type="checkbox" data-v="pared">Pared</label>
         </div>
       </div>
       <div id="pieceBar"></div>
@@ -287,6 +291,7 @@ const DEFAULTS = {
   edge: 'chaflan', edgeSize: 1.5,
   groove: false, grooveW: 10, grooveDepth: 1.6, grooveZ: 0,
   plateT: 3, edgeClr: 1.0,
+  mount: 'orejas', earSides: 'auto', earsPerSide: 2, earW: 22, earT: 4, earHoleD: 5, earSlot: true,
   material: 'PETG', price: 200,
   bed: 256,
 };
@@ -367,6 +372,15 @@ function computeLayout(p) {
   const eMax = L.fOff > 0 ? t * 0.6 : Math.min(p.lipT + t - 1.0, p.lipW - 2);
   if (e > eMax) { L.info.push(`El ${p.edge === 'chaflan' ? 'chaflán' : 'redondeo'} se limitó a ${r2(eMax)} mm.`); e = Math.max(0, eMax); }
   L.edge = e;
+
+  // Orejas de montaje (pestaña en L al ras de la parte trasera, hacia afuera)
+  L.ears = p.mount === 'orejas';
+  if (L.ears) {
+    L.earW = p.earW; L.earT = p.earT; L.earG = Math.min(5, p.earW * 0.25);
+    L.earU = -(p.earW + L.earG) / 2;
+    if (p.earW - L.earG < p.earHoleD + 4) L.warn.push('La oreja es muy angosta para el agujero: hazla más ancha o usa un tornillo más delgado.');
+    if (p.earT < 3) L.warn.push('Una oreja de menos de 3 mm de grosor puede quebrarse al apretar el tornillo.');
+  }
 
   // Esquinas
   L.R = p.corner === 'redonda' ? Math.max(0, Math.min(p.R, Math.min(p.W, p.H) / 2 - 15)) : 0;
@@ -465,6 +479,14 @@ function buildAll(wasm, p) {
   if (holes.length) prof = k(prof.subtract(k(CrossSection.union(holes.map(k)))));
   // recorte: nada delante del frente ni detrás del fondo
   prof = k(prof.intersect(rect(0, 200, 0, D)));
+  let profEar = null, earPolys = null;
+  if (L.ears) {
+    const tt = t * 0.6, z1 = D - p.earT, gg = L.earG;
+    const flange = rect(-p.earW, tt, z1, D);
+    const gusset = k(new CrossSection([[[-gg, z1 + 0.01], [tt, z1 + 0.01], [tt, z1 - gg - tt]]], 'NonZero'));
+    profEar = k(k(prof.add(flange)).add(gusset));
+    earPolys = k(k(flange.add(gusset)).subtract(rect(0, 200, -1, D + 1))).toPolygons();
+  }
   const profPolys = prof.toPolygons();
   const profArea = prof.area();
 
@@ -481,9 +503,15 @@ function buildAll(wasm, p) {
   }
 
   // Tramo recto en orientación de impresión (sección en XY, largo en Z)
-  function segmentRaw(len) {
-    let m = legRaw(len);
-    const hs = screwHolesFin(len);
+  function earHoles(len) {
+    const pos = len >= 40 ? [len * 0.25, len * 0.75] : [len / 2];
+    const r = p.earHoleD / 2, h = p.earT + 4, zc = D - p.earT / 2, sl = p.earSlot ? 6 : 0;
+    const cyl = (s) => k(k(k(Manifold.cylinder(h, r, r, 24, true)).rotate([-90, 0, 0])).translate([L.earU, zc, s]));
+    return pos.map((s) => (sl ? k(Manifold.hull([cyl(s - sl / 2), cyl(s + sl / 2)])) : cyl(s)));
+  }
+  function segmentRaw(len, ear) {
+    let m = ear ? k(profEar.extrude(len)) : legRaw(len);
+    const hs = [...screwHolesFin(len), ...(ear ? earHoles(len) : [])];
     if (hs.length) m = k(m.subtract(k(Manifold.union(hs))));
     return m;
   }
@@ -586,24 +614,47 @@ function buildAll(wasm, p) {
     list.forEach((c) => { c.pieceId = 'esquinero-' + letter; });
   }
 
-  // Tramos
+  // Tramos (con o sin oreja de montaje)
+  const earSides = (() => {
+    if (!L.ears) return [];
+    const svc0 = p.service;
+    if (p.earSides === 'tb') return ['top', 'bottom'];
+    if (p.earSides === 'lr') return ['left', 'right'];
+    if (p.earSides === 'all') return ['top', 'bottom', 'left', 'right'];
+    return svc0 === 'top' || svc0 === 'bottom' ? ['left', 'right'] : ['top', 'bottom'];
+  })();
+  if (L.ears && earSides.includes(p.service)) L.warn.push('Hay orejas en el lado removible: para abrirlo habrá que descolgar la caja. Elige “Auto” para ponerlas solo en los lados fijos.');
+  const earIdx = (n) => { if (!n) return []; if (p.earsPerSide >= 2 && n >= 2) return [0, n - 1]; return [Math.floor((n - 1) / 2)]; };
+  const sideSegs = { bottom: S.h.segs, top: S.h.segs, left: S.v.segs, right: S.v.segs };
+  const earMap = {};
+  for (const sd of ['bottom', 'right', 'top', 'left']) {
+    const n = sideSegs[sd].length; earMap[sd] = earSides.includes(sd) ? earIdx(n) : [];
+    if (earSides.includes(sd) && !n) L.warn.push(`El lado ${({ top: 'superior', bottom: 'inferior', left: 'izquierdo', right: 'derecho' })[sd]} no tiene bloques donde poner oreja.`);
+  }
+  const segKey = (len, ear) => len.toFixed(2) + (ear ? 'E' : '');
   const segLens = {};
-  const addLen = (s) => { const key = s.toFixed(2); segLens[key] = (segLens[key] || 0) + 1; };
-  [...S.h.segs, ...S.h.segs, ...S.v.segs, ...S.v.segs].forEach(addLen);
+  for (const sd of ['bottom', 'right', 'top', 'left']) sideSegs[sd].forEach((len, i) => { const key = segKey(len, earMap[sd].includes(i)); segLens[key] = (segLens[key] || 0) + 1; });
   const segIdOf = {};
-  const sortedLens = Object.keys(segLens).sort((x, y) => Math.abs(+y - p.blockL) < 1e-6 ? 1 : (+y - +x));
+  const sortedLens = Object.keys(segLens).sort((x, y) => {
+    const ex = x.endsWith('E'), ey = y.endsWith('E'), lx = parseFloat(x), ly = parseFloat(y);
+    const sx = Math.abs(lx - p.blockL) < 1e-6, sy = Math.abs(ly - p.blockL) < 1e-6;
+    return (ex - ey) || (sy - sx) || (ly - lx);
+  });
+  let earHoleCount = 0;
   for (const key of sortedLens) {
-    const len = +key;
-    const m0 = segmentRaw(len);
+    const len = parseFloat(key), ear = key.endsWith('E');
+    const m0 = segmentRaw(len, ear);
     geoms['seg-' + key] = toMesh(k(m0.transform(RAW2CAN)));
     const m = toPrint(m0);
     const inf = info(m);
     const std = Math.abs(len - p.blockL) < 1e-6;
-    const id = std ? `tramo-${Math.round(len)}` : `tramo-ajuste-${key.replace('.', '_')}`;
+    const id = (std ? `tramo-${Math.round(len)}` : `tramo-ajuste-${len.toFixed(2).replace('.', '_')}`) + (ear ? '-oreja' : '');
     segIdOf[key] = id;
+    const holesEar = ear ? (len >= 40 ? 2 : 1) : 0;
+    earHoleCount += holesEar * segLens[key];
     pieces.push({
-      id, kind: 'segment', name: std ? `Tramo ${r2(len / 10)} cm` : `Tramo de ajuste ${r2(len)} mm`,
-      desc: `${r2(len)} mm de largo${p.screwsPerBlock && len >= 20 ? `, ${len >= 40 && p.screwsPerBlock >= 2 ? 2 : 1} agujero(s) para la placa` : ''}`,
+      id, kind: 'segment', ear, name: (std ? `Tramo ${r2(len / 10)} cm` : `Tramo de ajuste ${r2(len)} mm`) + (ear ? ' con oreja' : ''),
+      desc: `${r2(len)} mm de largo${p.screwsPerBlock && len >= 20 ? `, ${len >= 40 && p.screwsPerBlock >= 2 ? 2 : 1} agujero(s) para la placa` : ''}${ear ? `; oreja en L de ${r2(p.earW)} mm con ${holesEar} ${p.earSlot ? 'ranura(s)' : 'agujero(s)'} de Ø${r2(p.earHoleD)} para la pared` : ''}`,
       qty: segLens[key], len, mesh: toMesh(m), ...inf,
     });
   }
@@ -642,8 +693,9 @@ function buildAll(wasm, p) {
     let s = sd.leg;
     joints.push({ side: sd.name, x: sd.start[0] + sd.dir[0] * s, y: sd.start[1] + sd.dir[1] * s, rot: sd.rot, out: sd.out, service: svc !== 'none' && (sd.name !== svc) && isAdjacent(sd.name, svc) && s === sd.leg });
     sd.segs.forEach((len, i) => {
-      const key = len.toFixed(2);
-      place.push({ geom: 'seg-' + key, piece: segIdOf[key], kind: 'segment', sx: 1, sy: 1, rot: sd.rot, tx: sd.start[0] + sd.dir[0] * s, ty: sd.start[1] + sd.dir[1] * s, side: sd.name, service: sd.name === svc, out: sd.out, idx: i });
+      const ear = earMap[sd.name].includes(i);
+      const key = segKey(len, ear);
+      place.push({ geom: 'seg-' + key, piece: segIdOf[key], kind: 'segment', len, ear, sx: 1, sy: 1, rot: sd.rot, tx: sd.start[0] + sd.dir[0] * s, ty: sd.start[1] + sd.dir[1] * s, side: sd.name, service: sd.name === svc, out: sd.out, idx: i });
       s += len;
       joints.push({ side: sd.name, x: sd.start[0] + sd.dir[0] * s, y: sd.start[1] + sd.dir[1] * s, rot: sd.rot, out: sd.out, service: false });
     });
@@ -676,16 +728,21 @@ function buildAll(wasm, p) {
   pieces.forEach((pc) => { pc.grams = (pc.vol / 1000) * dens * 0.92; volTot += pc.vol * pc.qty; nPrint += pc.qty; });
   const grams = (volTot / 1000) * dens * 0.92;
   const plateScrews = place.filter((q) => q.kind === 'segment').reduce((acc, q) => {
-    const len = +q.geom.slice(4); return acc + (p.screwsPerBlock >= 2 && len >= 40 ? 2 : p.screwsPerBlock >= 1 && len >= 20 ? 1 : 0);
+    const len = q.len; return acc + (p.screwsPerBlock >= 2 && len >= 40 ? 2 : p.screwsPerBlock >= 1 && len >= 20 ? 1 : 0);
   }, 0);
+  // peso aproximado armado (sin displays): acrílico 1.19 g/cm³, tapadera y placa de aluminio compuesto ≈ 1.27 g/cm³
+  const panelG = (c, dens) => (c.w * c.h * c.t) / 1000 * dens;
+  const panelsG = panelG(cut.front, 1.19) + panelG(cut.back, 1.27) + panelG(cut.plate, 1.27);
   const totals = {
     pieces: nPrint, grams, cost: (grams / 1000) * p.price, joints: nJoints,
     plateScrews, serviceScrews: svc !== 'none' && L.keys ? 2 : 0, perimeter: 2 * (W + H),
+    wallScrews: earHoleCount, ears: pieces.filter((q) => q.ear).reduce((a2, q) => a2 + q.qty, 0), earSides,
+    boxKg: (grams + panelsG) / 1000,
   };
 
   // limpiar memoria WASM
   for (const o of G) { try { o.delete(); } catch (e) { /* ya liberado */ } }
-  return { L, S, pieces, geoms, place, joints, cut, totals, profPolys, profArea };
+  return { L, S, pieces, geoms, place, joints, cut, totals, profPolys, profArea, earPolys };
 }
 
 function isAdjacent(a, b) {
@@ -2477,6 +2534,7 @@ const IC = {
   mod: '<rect x="3" y="9" width="6" height="6" rx="1"/><rect x="15" y="9" width="6" height="6" rx="1"/><path d="M9 12h6"/>',
   fin2: '<path d="M12 3l2.5 5.5L20 9l-4 4 1 6-5-3-5 3 1-6-4-4 5.5-.5z"/>',
   prn: '<path d="M6 9V3h12v6 M6 18H4v-7h16v7h-2 M7 14h10v7H7z"/>',
+  wall: '<path d="M4 3v18 M4 8h7v8H4 M7 11v2 M14 6h6 M14 12h6 M14 18h6"/>',
 };
 const SCHEMA = [
   { id: 'main', title: 'Medidas principales', sub: 'Tamaño de la caja y estilo', ic: 'box', open: true, items: [
@@ -2530,6 +2588,17 @@ const SCHEMA = [
     { k: 'keyL', label: 'Largo del conector', unit: 'mm', min: 16, max: 80, step: 1, show: (s) => s.keys, half: true },
     { k: 'keyClear', label: 'Holgura conector', unit: 'mm', min: 0, max: 0.8, step: 0.05, show: (s) => s.keys, half: true },
     { k: 'svcScrewD', label: 'Agujero tornillo de servicio', unit: 'mm', min: 1.5, max: 5, step: 0.1, show: (s) => s.keys && s.service !== 'none', hint: () => '2.8 mm para autorroscante #4.' },
+  ]},
+  { id: 'mont', title: 'Montaje en pared', sub: 'Orejas en L integradas en los bloques', ic: 'wall', items: [
+    { k: 'mount', label: 'Sistema de montaje', type: 'seg', options: [['orejas', 'Orejas en L'], ['none', 'Sin orejas']], dims: ['ear'],
+      hint: (s) => s.mount === 'none' ? 'Sin orejas: la caja se instala con accesorios aparte (ver pestaña Armado).' : 'Algunos bloques de 10 cm salen con una pestaña en L al ras de la parte trasera, con ranuras para atornillar a la pared. Se imprimen de pie igual que los demás, sin soportes.' },
+    { k: 'earSides', label: '¿En qué lados?', type: 'seg', options: [['auto', 'Auto'], ['tb', 'Arriba/abajo'], ['lr', 'Laterales'], ['all', 'Los 4']], show: (s) => s.mount === 'orejas',
+      hint: (s) => { const sides = result && result.totals.earSides ? result.totals.earSides.map((x) => SIDE_NAME[toGeomSide(x)]) : []; return s.earSides === 'auto' ? `Automático: en los lados ${sides.join(' y ')}, los que no se abren.` : ''; } },
+    { k: 'earsPerSide', label: 'Orejas por lado', type: 'seg', options: [[1, '1 al centro'], [2, '2 en los extremos']], show: (s) => s.mount === 'orejas' },
+    { k: 'earW', label: 'Cuánto sobresale', unit: 'mm', min: 12, max: 60, step: 0.5, dims: ['ear'], show: (s) => s.mount === 'orejas', half: true },
+    { k: 'earT', label: 'Grosor', unit: 'mm', min: 2, max: 10, step: 0.1, dims: ['ear'], show: (s) => s.mount === 'orejas', half: true },
+    { k: 'earHoleD', label: 'Agujero para tornillo', unit: 'mm', min: 3, max: 10, step: 0.1, dims: ['ear'], show: (s) => s.mount === 'orejas', hint: () => '5 mm para tornillo #10 con tarugo de ¼″.' },
+    { k: 'earSlot', label: 'Agujero alargado (ranura) para nivelar', type: 'toggle', dims: ['ear'], show: (s) => s.mount === 'orejas' },
   ]},
   { id: 'acab', title: 'Acabado y detalles', sub: 'Ranura decorativa / luz lateral', ic: 'fin2', items: [
     { k: 'groove', label: 'Ranura en el costado', type: 'toggle', dims: ['groove'], hint: () => 'Una línea decorativa alrededor de la caja. Con 10 mm de ancho cabe una tira LED para dar un halo de luz.' },
@@ -2632,7 +2701,7 @@ function rebuild() {
   catch (e) { console.error(e); renderAlerts(null, 'No se pudo generar la geometría con estos valores: ' + (e.message || e)); return; }
   result = r;
   update3D(r); drawProfile(r); renderStats(r); renderPieces(r); renderCut(r); renderAssembly(r); renderAlerts(r);
-  saveLocal();
+  syncParams(); saveLocal();
 }
 
 // ======================================================================= 3D
@@ -2666,6 +2735,8 @@ const mats = {
   segA: new THREE.MeshStandardMaterial({ color: '#2c5d8f', roughness: 0.55 }),
   segB: new THREE.MeshStandardMaterial({ color: '#5b90c6', roughness: 0.55 }),
   adj: new THREE.MeshStandardMaterial({ color: '#e0a526', roughness: 0.55 }),
+  ear: new THREE.MeshStandardMaterial({ color: '#17a589', roughness: 0.55 }),
+  wall: new THREE.MeshStandardMaterial({ color: '#e9e4da', roughness: 0.95 }),
   acrylic: new THREE.MeshPhysicalMaterial({ color: '#dff1ff', transparent: true, opacity: 0.2, roughness: 0.04, metalness: 0, clearcoat: 1, depthWrite: false }),
   back: new THREE.MeshStandardMaterial({ color: '#bfc7d0', roughness: 0.32, metalness: 0.55 }),
   plate: new THREE.MeshStandardMaterial({ color: '#30343b', roughness: 0.7 }),
@@ -2745,9 +2816,9 @@ function roundedRectShape(w, h, r) {
 const disposeGroup = (g) => { g.traverse((o) => { if (o.geometry) o.geometry.dispose(); }); g.clear(); };
 
 let geoCache = {}, edgeCache = {};
-let view = { mode: 'armada', acrilico: true, placa: true, tapadera: true, modulos: false, corte: false };
+let view = { mode: 'armada', acrilico: true, placa: true, tapadera: true, modulos: false, corte: false, pared: false };
 let anim = { explode: 0, open: 0 }, target = { explode: 0, open: 0 };
-let selectedPiece = null, dirty = true, firstFit = true;
+let selectedPiece = null, dirty = true, firstFit = true, wallMesh = null;
 const ease = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
 
 function update3D(r) {
@@ -2768,11 +2839,11 @@ function update3D(r) {
     if (q.kind === 'corner') { o.scale.set(q.sx, q.sy, 1); o.position.set(q.tx, q.ty, 0); cx = q.tx; cy = q.ty; }
     else {
       o.rotation.z = (q.rot * Math.PI) / 180; o.position.set(q.tx, q.ty, 0);
-      const len = +q.geom.slice(4); const a = o.rotation.z; cx = q.tx + Math.cos(a) * len / 2; cy = q.ty + Math.sin(a) * len / 2;
+      const len = q.len; const a = o.rotation.z; cx = q.tx + Math.cos(a) * len / 2; cy = q.ty + Math.sin(a) * len / 2;
     }
     const outv = q.kind === 'corner' ? [q.out[0] * 0.7071, q.out[1] * 0.7071] : q.out;
-    const isStd = q.kind === 'segment' && Math.abs(+q.geom.slice(4) - state.blockL) < 1e-6;
-    const modMat = q.kind === 'corner' ? mats.corner : !isStd ? mats.adj : (segCount[q.side]++ % 2 ? mats.segB : mats.segA);
+    const isStd = q.kind === 'segment' && Math.abs(q.len - state.blockL) < 1e-6;
+    const modMat = q.kind === 'corner' ? mats.corner : q.ear ? (segCount[q.side]++, mats.ear) : !isStd ? mats.adj : (segCount[q.side]++ % 2 ? mats.segB : mats.segA);
     o.userData = { base: o.position.clone(), c: [cx, cy], out: outv, service: q.service, mesh, modMat, piece: q.piece };
     frameG.add(o);
   }
@@ -2812,6 +2883,11 @@ function update3D(r) {
       capG.add(new THREE.Mesh(geo, mats.cap));
     }
   }
+  const big = Math.max(state.W, state.H) * 2.6;
+  const wall = new THREE.Mesh(new THREE.PlaneGeometry(big, big), mats.wall);
+  wall.position.z = state.D + 0.4; wall.rotation.y = Math.PI; wall.userData = { kind: 'pared' };
+  if (wallMesh) { wallMesh.parent && wallMesh.parent.remove(wallMesh); wallMesh.geometry.dispose(); }
+  root.add(wall); wallMesh = wall;
   applyLook(); applyView();
   if (firstFit) { setCamera('iso'); firstFit = false; }
   $('#dimTag').innerHTML = `${fmt(state.W / 10)} × ${fmt(state.H / 10)} cm <small>profundidad ${fmt(state.D, 1)} mm (${inch(state.D)}) · perímetro ${fmt(r.totals.perimeter / 1000, 2)} m</small>`;
@@ -2835,6 +2911,7 @@ function applyView() {
   const clip = view.corte && view.mode !== 'pieza' ? [clipPlane] : [];
   for (const m of [mats.frame, mats.corner, mats.segA, mats.segB, mats.adj, mats.acrylic, mats.back, mats.plate, mats.key, mats.edges, dispMats[5]]) { m.clippingPlanes = clip; m.side = clip.length && m !== mats.acrylic && m !== mats.edges ? THREE.DoubleSide : THREE.FrontSide; m.needsUpdate = true; }
   capG.visible = clip.length > 0;
+  if (wallMesh) wallMesh.visible = view.pared && view.mode !== 'despiece';
   root.visible = view.mode !== 'pieza'; pieceG.visible = view.mode === 'pieza';
   panelG.children.forEach((o) => { o.visible = !!view[o.userData.kind]; });
   target.explode = view.mode === 'despiece' ? 1 : 0;
@@ -2850,7 +2927,8 @@ function renderLegend() {
   const mod = view.modulos || view.mode === 'despiece';
   if (!mod && view.mode !== 'abrir') { lg.innerHTML = matchMedia('(pointer:coarse)').matches ? '<span>Un dedo gira · dos dedos acercan y mueven</span>' : '<span>Arrastra para girar · rueda para acercar · clic derecho para mover</span>'; return; }
   const hasAdj = result && result.pieces.some((p) => p.kind === 'segment' && Math.abs(p.len - state.blockL) > 1e-6);
-  lg.innerHTML = (mod ? `<span><i style="background:#ef4a1f"></i>Esquinero</span><span><i style="background:#2c5d8f"></i><i style="background:#5b90c6"></i>Bloque ${r1(state.blockL / 10)} cm</span>${hasAdj ? '<span><i style="background:#e0a526"></i>Ajuste</span>' : ''}` : '') +
+  const hasEar = result && result.pieces.some((p) => p.ear);
+  lg.innerHTML = (mod ? `<span><i style="background:#ef4a1f"></i>Esquinero</span><span><i style="background:#2c5d8f"></i><i style="background:#5b90c6"></i>Bloque ${r1(state.blockL / 10)} cm</span>${hasEar ? '<span><i style="background:#17a589"></i>Bloque con oreja</span>' : ''}${hasAdj ? '<span><i style="background:#e0a526"></i>Ajuste</span>' : ''}` : '') +
     (result && result.L.keys ? '<span><i style="background:#ffb020"></i>Conector</span>' : '') +
     (view.mode === 'abrir' ? `<span>Lado ${SIDE_NAME[state.service]} desmontado</span>` : '');
 }
@@ -2929,7 +3007,7 @@ function showPiece(id) {
   const ed = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 32), new THREE.LineBasicMaterial({ color: '#0d2744', transparent: true, opacity: 0.35 })); ed.rotation.x = -Math.PI / 2;
   pieceG.add(m, ed);
   const s = pc.size;
-  const tip = pc.kind === 'corner' ? (result.L.R > 0 ? 'Una pierna acostada y la otra parada. Activa “soporte solo en la cama” para la curva.' : 'Una pierna acostada y la otra parada: sin soportes.') : pc.kind === 'segment' ? 'De pie, como sale el archivo: sin soportes y con las pestañas perfectas.' : 'Acostado. Imprime varios de una vez.';
+  const tip = pc.kind === 'corner' ? (result.L.R > 0 ? 'Una pierna acostada y la otra parada. Activa “soporte solo en la cama” para la curva.' : 'Una pierna acostada y la otra parada: sin soportes.') : pc.kind === 'segment' ? (pc.ear ? 'De pie, como sale el archivo: la oreja sale pegada a la cama, sin soportes.' : 'De pie, como sale el archivo: sin soportes y con las pestañas perfectas.') : 'Acostado. Imprime varios de una vez.';
   $('#pieceBar').innerHTML = `<b>${pc.name} · ×${pc.qty}</b>${fmt(s[0])} × ${fmt(s[1])} × ${fmt(s[2])} mm · ${fmt(pc.grams, 0)} g c/u<br><span style="color:#b9cbe0">${tip}</span><div style="margin-top:8px;display:flex;gap:6px"><button class="btn sm primary" id="pbStl">Descargar STL</button><button class="btn sm ghost" id="pbBack">Volver a la caja</button></div>`;
   $('#pbStl').onclick = () => downloadPiece(pc);
   $('#pbBack').onclick = () => setMode('armada');
@@ -2972,7 +3050,9 @@ function drawProfile(r) {
   const { L } = r; const p = state; const D = p.D, t = p.t;
   const uMax = Math.max(L.finW, L.lipW, L.backRibW, L.frontRibW, L.keys ? L.chUw : 0);
   const ext = 24; const xR = uMax + ext;
-  const x0 = -19, x1 = xR + 17, y0 = -17, y1 = D + 9;
+  const earOn = !!(r.earPolys && L.ears);
+  const xD = earOn ? -(L.earW + 7) : -10;
+  const x0 = xD - 9, x1 = xR + 17, y0 = -17, y1 = D + 9;
   const NS = (tag, attrs, inner = '') => `<${tag} ${Object.entries(attrs).map(([a, v]) => `${a}="${v}"`).join(' ')}>${inner}</${tag}>`;
   let s = '';
   s += `<defs><marker id="ar" viewBox="0 0 6 6" refX="5" refY="3" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0 0L6 3L0 6z" fill="currentColor" stroke="none"/></marker>
@@ -3008,8 +3088,13 @@ function drawProfile(r) {
   const hdim = (k, ua, ub, z, label, zFrom) => `<g class="dim" data-k="${k}">${zFrom !== undefined ? `<line x1="${ua}" y1="${z}" x2="${ua}" y2="${zFrom}" stroke-width=".15"/><line x1="${ub}" y1="${z}" x2="${ub}" y2="${zFrom}" stroke-width=".15" stroke-dasharray=".6 .5"/>` : ''}<line x1="${ua}" y1="${z}" x2="${ub}" y2="${z}" stroke-width=".22" marker-start="url(#ar)" marker-end="url(#ar)"/><text x="${(ua + ub) / 2}" y="${z - 0.9}" text-anchor="middle">${label}</text></g>`;
   const vdim = (k, za, zb, u, label, side = 1, uFrom) => `<g class="dim" data-k="${k}">${uFrom !== undefined ? `<line x1="${uFrom}" y1="${za}" x2="${u}" y2="${za}" stroke-width=".15" stroke-dasharray=".6 .5"/><line x1="${uFrom}" y1="${zb}" x2="${u}" y2="${zb}" stroke-width=".15" stroke-dasharray=".6 .5"/>` : ''}<line x1="${u}" y1="${za}" x2="${u}" y2="${zb}" stroke-width=".22" marker-start="url(#ar)" marker-end="url(#ar)"/><text x="${u + side * 1.2}" y="${(za + zb) / 2 + 0.85}" text-anchor="${side > 0 ? 'start' : 'end'}">${label}</text></g>`;
   const vdimRot = (k, za, zb, u, label) => `<g class="dim" data-k="${k}"><line x1="${u}" y1="${za}" x2="${u}" y2="${zb}" stroke-width=".22" marker-start="url(#ar)" marker-end="url(#ar)"/><text transform="translate(${u - 1.2} ${(za + zb) / 2}) rotate(-90)" text-anchor="middle">${label}</text></g>`;
-  s += vdimRot('D', 0, D, -10, `${r1(D)} mm · ${inch(D)}`);
-  s += `<line x1="-11.5" y1="0" x2="0" y2="0" stroke="#9aa8b6" stroke-width=".12"/><line x1="-11.5" y1="${D}" x2="0" y2="${D}" stroke="#9aa8b6" stroke-width=".12"/>`;
+  s += vdimRot('D', 0, D, xD, `${r1(D)} mm · ${inch(D)}`);
+  s += `<line x1="${xD - 1.5}" y1="0" x2="0" y2="0" stroke="#9aa8b6" stroke-width=".12"/><line x1="${xD - 1.5}" y1="${D}" x2="${earOn ? -L.earW : 0}" y2="${D}" stroke="#9aa8b6" stroke-width=".12"/>`;
+  if (earOn) {
+    const ep = r.earPolys.map((poly) => 'M' + poly.map(([u, z]) => `${r2s(u)} ${r2s(z)}`).join('L') + 'Z').join('');
+    s += `<g class="dim" data-k="ear"><path d="${ep}" fill="currentColor" fill-opacity=".18" stroke="currentColor" stroke-width=".3" stroke-dasharray="1 .5"/><line x1="${L.earU}" y1="${D - L.earT - 2}" x2="${L.earU}" y2="${D + 2}" stroke-width=".3" stroke-dasharray="1 .6"/><text x="${-L.earW / 2}" y="${D - L.earT - 3.4}" text-anchor="middle">oreja ${r1(L.earW)}</text><text x="${-L.earW / 2}" y="${D + 3.6}" text-anchor="middle" style="font-weight:500">solo bloques de montaje</text></g>`;
+  }
+
   s += hdim('lipW', 0, L.lipW, -4, `orilla ${r1(L.lipW)}`, L.fLip0);
   s += hdim('finW', 0, L.finW, -10.5, `aleta ${r1(L.finW)}`, L.fin0);
   const xd = xR + 2;
@@ -3089,12 +3174,14 @@ function renderCut(r) {
     <div>Ventana visible (borde de la aleta)</div><div>${fmt(c.window.w, 1)} × ${fmt(c.window.h, 1)} mm</div>
     <div>Hueco de la orilla frontal</div><div>${fmt(p.W - 2 * p.lipW, 1)} × ${fmt(p.H - 2 * p.lipW, 1)} mm</div>
     <div>Profundidad para displays</div><div>${r1(r.L.displaySpace)} mm</div>
+    <div>Peso aprox. armada (sin displays)</div><div>${fmt(r.totals.boxKg, 1)} kg</div>
   </div>
   <h4>Tornillería y consumibles</h4>
   <table class="ptable">
     ${r.L.keys ? `<tr><td>Conectores impresos (incluidos en el ZIP)</td><td>${r.totals.joints}</td></tr>` : ''}
     <tr><td>Tornillos para la placa (autorroscante #6 × ½″)</td><td>${plateScrews ? `hasta ${plateScrews}` : '—'}</td></tr>
     ${r.totals.serviceScrews ? `<tr><td>Tornillos del lado removible (autorroscante #4 × ½″)</td><td>2</td></tr>` : ''}
+    ${r.totals.wallScrews ? `<tr><td>Tornillos a pared #10 × 1½″ + tarugo ¼″ (en ${r.totals.ears} orejas)</td><td>${r.totals.wallScrews}</td></tr>` : ''}
     <tr><td>Pegamento: cianoacrilato en gel o epóxico</td><td>${r.totals.joints - (r.totals.serviceScrews ? 2 : 0)} uniones</td></tr>
   </table>
   <p class="note" style="margin-top:12px">Medidas de corte = medida exterior − 2 × (pared ${r1(p.t)} mm + holgura ${r1(p.edgeClr)} mm). Si cortas con láser o CNC, puedes copiar estas medidas tal cual.</p>`;
@@ -3109,7 +3196,17 @@ function renderAssembly(r) {
     svc !== 'none' ? `<b>Desliza el acrílico</b> por el carril frontal y la <b>tapadera</b> por el riel trasero desde el lado abierto.` : `<b>Coloca el acrílico y la tapadera</b> en sus carriles antes de pegar el último lado.`,
     svc !== 'none' ? `<b>Cierra con el lado ${SIDE_NAME[svc]}</b>: entra en los conectores y se fija con 2 tornillos #4 por los agujeros de sus esquineros. Para dar servicio, se quitan esos 2 tornillos y el lado sale completo.` : `<b>Listo.</b> Revisa que los paneles queden firmes.`,
   ];
+  if (T.ears) steps.push(`<b>Instala en la pared</b>: presenta la caja, marca las ${T.wallScrews} ranuras de las ${T.ears} orejas (lados ${T.earSides.map((x) => SIDE_NAME[toGeomSide(x)]).join(' y ')}), perfora, pon tarugos y atornilla. ${p.earSlot ? 'Las ranuras dejan corregir unos milímetros para nivelar antes de apretar.' : ''}`);
   $('#t-armado').innerHTML = `<h4>Paso a paso</h4><ol class="steps">${steps.map((s) => `<li>${s}</li>`).join('')}</ol>
+  <h4>Accesorios para instalar</h4>
+  <table class="ptable acc">
+    <tr><td><b>Orejas en L integradas</b> <span class="tag">incluidas</span><br><span class="d">Pared de block o concreto: tarugo plástico ¼″ + tornillo #10 × 1½″. Tablayeso: ancla de mariposa o tipo toggle. Estructura metálica: tornillo punta broca #10.</span></td><td>${T.ears ? `${T.ears} orejas` : 'Apagadas'}</td></tr>
+    <tr><td><b>Colgador oculto tipo “riel francés”</b><br><span class="d">Un ángulo de aluminio de 1″ atornillado detrás de las orejas del lado superior, que se engancha en otro ángulo fijo a la pared. No quedan tornillos a la vista y se descuelga para dar servicio. Nunca lo cuelgues de la tapadera: solo la sostienen los rieles. En cajas de más de 3 kg, súmale orejas abajo.</span></td><td>Opción limpia</td></tr>
+    <tr><td><b>Cáncamos para colgar del techo</b><br><span class="d">Dos insertos roscados M6 (de calor) en el lado superior y cáncamos M6 con cable de acero. Ideal para rótulos sobre ventanillas o mostradores.</span></td><td>Interiores</td></tr>
+    <tr><td><b>Abrazaderas a poste o tubo</b><br><span class="d">Abrazadera tipo omega de 1½″–2″ atornillada a las orejas. Para exteriores o rótulos de bandera.</span></td><td>Exterior</td></tr>
+    <tr><td><b>Patas de mostrador</b><br><span class="d">Dos patas impresas en L atornilladas a las orejas del lado inferior para dejar la caja parada sobre un mueble.</span></td><td>Mostrador</td></tr>
+  </table>
+  <p class="note" style="margin-top:10px">Peso aprox. de la caja armada sin displays: <b>${fmt(T.boxKg, 1)} kg</b>. Para exterior deja 1–2 mm de separación de la pared en la parte de abajo para que el agua no se quede atrapada.</p>
   <h4>Ajustes de impresión sugeridos</h4>
   <table class="ptable">
     <tr><td>Material</td><td>${p.material}${p.material === 'PLA' ? ' (solo interior)' : ''}</td></tr>
